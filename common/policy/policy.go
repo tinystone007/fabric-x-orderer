@@ -113,11 +113,26 @@ func (cp *DefaultConfigUpdateProposer) AuthorizeAndVerifyConfigUpdate(envelope *
 }
 
 func BuildVerifiedConfigRequest(request *protos.Request, configEnvelope *cb.ConfigEnvelope, bundle channelconfig.Resources, signer identity.SignerSerializer, verifier *requestfilter.RulesVerifier) (*protos.Request, error) {
-	// Wrap the config envelope and sign, prepare a matching request
-	config, err := protoutil.CreateSignedEnvelope(cb.HeaderType_CONFIG, bundle.ConfigtxValidator().ChannelID(), signer, configEnvelope, int32(0), 0)
+	// Wrap the config envelope and sign, prepare a matching request.
+	// The envelope is constructed manually instead of via protoutil.CreateSignedEnvelope
+	// because the channel header must carry a transaction ID: the committer indexes
+	// every transaction (config blocks included) by TxID and rejects envelopes with an
+	// empty one (MALFORMED_MISSING_TX_ID), silently dropping the config update.
+	payloadSignatureHeader, err := protoutil.NewSignatureHeader(signer)
 	if err != nil {
-		return nil, fmt.Errorf("error creating a signed envelope, err: %s", err)
+		return nil, fmt.Errorf("error creating a signature header, err: %s", err)
 	}
+	payloadChannelHeader := protoutil.MakeChannelHeader(cb.HeaderType_CONFIG, int32(0), bundle.ConfigtxValidator().ChannelID(), 0)
+	payloadChannelHeader.TxId = protoutil.ComputeTxID(payloadSignatureHeader.Nonce, payloadSignatureHeader.Creator)
+	paylBytes := protoutil.MarshalOrPanic(&cb.Payload{
+		Header: protoutil.MakePayloadHeader(payloadChannelHeader, payloadSignatureHeader),
+		Data:   protoutil.MarshalOrPanic(configEnvelope),
+	})
+	signature, err := signer.Sign(paylBytes)
+	if err != nil {
+		return nil, fmt.Errorf("error signing config envelope payload, err: %s", err)
+	}
+	config := &cb.Envelope{Payload: paylBytes, Signature: signature}
 
 	configRequest := &protos.Request{
 		Payload:    config.Payload,
